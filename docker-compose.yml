@@ -1,0 +1,33 @@
+version: '3.8'
+
+services:
+  # === KONTAINER NODE.JS
+  api_watercharger:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # Data ini bakal otomatis dibaca sama process.env di server.js
+      - DB_HOST=db_watercharger
+      - DB_USER=root
+      - DB_PASSWORD=
+      - DB_NAME=airgalon
+    depends_on:
+      - db_watercharger
+
+  # === KONTAINER MYSQL ===
+  db_watercharger:
+    image: mysql:8.0
+    restart: always
+    environment:
+      # Perintah biar MySQL bisa jalan tanpa password (kayak Laragon/XAMPP)
+      MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+      MYSQL_DATABASE: airgalon
+    ports:
+      - "3306:3306"
+    volumes:
+      - db_data:/var/lib/mysql
+      - ./airgalon.sql:/docker-entrypoint-initdb.d/airgalon.sql
+
+volumes:
+  db_data:
