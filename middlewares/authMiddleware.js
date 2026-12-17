@@ -8,7 +8,6 @@ module.exports = (req, res, next) => {
         const token = authHeader.replace('Bearer ', '');
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
         
-        // FIX 0% KELEMAHAN: Standarisasi penamaan id agar tidak undefined
         req.user = {
             ...decoded,
             id: decoded.id || decoded.userId || decoded.user_id
@@ -23,3 +22,4 @@ module.exports = (req, res, next) => {
         return res.status(400).json({ message: 'Token tidak valid atau kedaluwarsa!', error: error.message });
     }
 };
+

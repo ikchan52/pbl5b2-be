@@ -2,7 +2,7 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
-const expressListRoutes = require('express-list-routes'); // 1. Import library
+const expressListRoutes = require('express-list-routes');
 
 const authRoutes = require('./routes/authRoutes');
 const iotRoutes = require('./routes/iotRoutes'); 
@@ -34,9 +34,8 @@ startHeartbeatWorker();
 
 const PORT = process.env.PORT || 8000;
 app.listen(PORT, () => {
-    console.log(`🚀 API AquaHub jalan keren di http://localhost:${PORT}`);
+    console.log(`🚀 API jalan di http://localhost:${PORT}`);
     
-    // 2. Cetak daftar route untuk kebutuhan screenshot UTS
     console.log("=== DAFTAR ROUTE API ===");
     console.log(expressListRoutes(app));
 });

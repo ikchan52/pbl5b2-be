@@ -34,17 +34,24 @@ exports.login = async (req, res) => {
 exports.register = async (req, res) => {
     try {
         const email = req.body.email?.trim().toLowerCase();
-        const { name, phone_number, password } = req.body;
+        const { name, password } = req.body;
+        const phone = req.body.phone_number ? String(req.body.phone_number).trim() : '';
 
         const emailRegex = /^[a-zA-Z0-9._%+-]+@(gmail\.com|yahoo\.com|email\.com|hotmail\.com|outlook\.com|icloud\.com)$/i;
         if (!emailRegex.test(email)) return res.status(400).json({ success: false, message: 'Gunakan email resmi!' });
+
+        if (phone !== '' && !/^[0-9]{10,15}$/.test(phone)) {
+            return res.status(400).json({ success: false, message: 'Nomor telepon hanya boleh angka (10-15 digit)!' });
+        }
 
         const { rows: results } = await db.query('SELECT * FROM users WHERE email = $1', [email]);
         if (results.length > 0) return res.status(400).json({ success: false, message: 'Email udah terdaftar!' });
         
         const uniqueBarcode = crypto.randomUUID();
-        await db.query('INSERT INTO users (identity_barcode, name, email, phone_number, password, profile_picture, points, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())', 
-            [uniqueBarcode, name, email, phone_number || '', bcrypt.hashSync(password, 10), '', 0]);
+        await db.query(
+            'INSERT INTO users (identity_barcode, name, email, phone_number, password, profile_picture, points, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())', 
+            [uniqueBarcode, name, email, phone, bcrypt.hashSync(password, 10), '', 0]
+        );
         
         res.json({ success: true, message: 'Akun berhasil dibuat!', is_new_user: true });
     } catch (error) { res.status(500).json({ success: false, message: 'Error server: ' + error.message }); }
@@ -93,12 +100,17 @@ exports.loginGoogle = async (req, res) => {
 exports.updateProfile = async (req, res) => {
     try {
         const userId = req.user.id; 
-        const { name, phone_number, password, profile_picture } = req.body;
+        const { name, password, profile_picture } = req.body;
+        const phone = req.body.phone_number ? String(req.body.phone_number).trim() : '';
+
+        if (phone !== '' && !/^[0-9]{10,15}$/.test(phone)) {
+            return res.status(400).json({ success: false, message: 'Nomor telepon hanya boleh angka (10-15 digit)!' });
+        }
         
         if (profile_picture && profile_picture.length > 2800000) return res.status(400).json({ success: false, message: 'Maksimal 2 MB!' });
 
         let updateQuery = 'UPDATE users SET name = $1, phone_number = $2, updated_at = NOW()';
-        let params = [name, phone_number || ''];
+        let params = [name, phone];
         let c = 3;
 
         if (password?.trim()) { updateQuery += `, password = $${c++}`; params.push(bcrypt.hashSync(password, 10)); }

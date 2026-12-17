@@ -3,7 +3,7 @@ require('dotenv').config();
 
 const db = new Pool({
     connectionString: process.env.SUPABASE_URL,
-    ssl: { rejectUnauthorized: false }, // Wajib untuk Supabase
+    ssl: { rejectUnauthorized: false },
     max: 10,
     idleTimeoutMillis: 30000
 });

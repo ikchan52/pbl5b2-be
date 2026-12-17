@@ -1,10 +1,238 @@
+const crypto = require('crypto');
 const db = require('../config/database');
+
+const PRICE_PER_ML = 5;
+
+function getMidtransConfig() {
+    const serverKey = (process.env.MIDTRANS_SERVER_KEY || '').trim();
+    if (!serverKey) {
+        throw new Error('MIDTRANS_SERVER_KEY belum dikonfigurasi di .env backend');
+    }
+    const isProd = (process.env.MIDTRANS_IS_PRODUCTION || '').trim() === 'true';
+    return {
+        authHeader: 'Basic ' + Buffer.from(`${serverKey}:`).toString('base64'),
+        serverKey,
+        snapUrl: isProd
+            ? 'https://app.midtrans.com/snap/v1/transactions'
+            : 'https://app.sandbox.midtrans.com/snap/v1/transactions',
+        apiBaseUrl: isProd
+            ? 'https://api.midtrans.com/v2'
+            : 'https://api.sandbox.midtrans.com/v2'
+    };
+}
+
+function mapMidtransStatus(txStatus) {
+    if (txStatus === 'settlement' || txStatus === 'capture' || txStatus === 'success') return 'success';
+    if (txStatus === 'expire' || txStatus === 'cancel' || txStatus === 'deny' || txStatus === 'failure') return 'failed';
+    if (txStatus === 'pending') return 'pending';
+    return null;
+}
+
+async function generateUniqueCode() {
+    for (let i = 0; i < 10; i++) {
+        const candidate = Math.floor(100000 + Math.random() * 900000).toString();
+        const { rows } = await db.query('SELECT id FROM vouchers WHERE code = $1', [candidate]);
+        if (rows.length === 0) return candidate;
+    }
+    return Math.floor(100000 + Math.random() * 900000).toString();
+}
+
+async function syncTransactionStatus(orderId, midtransStatus, paymentType) {
+    const mappedStatus = mapMidtransStatus(midtransStatus);
+    if (!mappedStatus) return null;
+
+    const { rows: results } = await db.query('SELECT * FROM transactions WHERE order_id = $1', [orderId]);
+    if (results.length === 0) return null;
+
+    const tx = results[0];
+    const currentDbStatus = (tx.status || '').toLowerCase();
+
+    if (currentDbStatus === 'success') {
+        return { ...tx, status: 'success' };
+    }
+    if (currentDbStatus === 'failed' && mappedStatus === 'pending') {
+        return { ...tx, status: 'failed' };
+    }
+
+    const finalCode = tx.code && /^\d{6}$/.test(tx.code) ? tx.code : await generateUniqueCode();
+    const finalMethod = paymentType || tx.method || 'QRIS';
+
+    let updateQuery = 'UPDATE transactions SET status = $1, code = $2, method = $3';
+    if (mappedStatus === 'success' || mappedStatus === 'failed') {
+        updateQuery += ', created_at = NOW()';
+    }
+    updateQuery += ' WHERE order_id = $4 RETURNING *';
+
+    const { rows: updated } = await db.query(updateQuery, [mappedStatus, finalCode, finalMethod, orderId]);
+
+    if (mappedStatus === 'success') {
+        const { rows: voucherCheck } = await db.query('SELECT id FROM vouchers WHERE code = $1', [finalCode]);
+        if (voucherCheck.length === 0) {
+            await db.query(
+                'INSERT INTO vouchers (code, user_id, value_liter, status, created_at) VALUES ($1, $2, $3, $4, NOW())',
+                [finalCode, tx.user_id, tx.volume, 'pending']
+            );
+        }
+    }
+
+    return updated[0];
+}
+
+exports.createTransaksi = async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const volume = parseInt(req.body.volume, 10);
+
+        if (isNaN(volume) || volume < 100 || volume > 1500) {
+            return res.status(400).json({
+                success: false,
+                message: 'Volume air harus antara 100 ml hingga 1500 ml.'
+            });
+        }
+
+        const amount = volume * PRICE_PER_ML;
+        const orderId = `WC-${Date.now()}-${userId}`;
+        const code = await generateUniqueCode();
+        const { authHeader, snapUrl } = getMidtransConfig();
+
+        const snapRes = await fetch(snapUrl, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                Authorization: authHeader
+            },
+            body: JSON.stringify({
+                transaction_details: { order_id: orderId, gross_amount: amount },
+                item_details: [{ id: 'ITEM1', price: amount, quantity: 1, name: `Refill Air ${volume} ml` }],
+                expiry: { unit: 'seconds', duration: 60 }
+            })
+        });
+
+        const snapData = await snapRes.json();
+        if (!snapRes.ok || !snapData.token) {
+            console.error('❌ MIDTRANS SNAP ERROR:', snapRes.status, snapData);
+            return res.status(502).json({
+                success: false,
+                message: snapData.error_messages?.[0] || snapData.status_message || snapData.message || `Gagal membuat transaksi Midtrans (HTTP ${snapRes.status}).`
+            });
+        }
+
+        await db.query(
+            `INSERT INTO transactions (user_id, order_id, code, snap_token, volume, price, status, method, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, 'draft', 'Belum Dipilih', NOW())`,
+            [userId, orderId, code, snapData.token, String(volume), amount]
+        );
+
+        res.json({
+            success: true,
+            order_id: orderId,
+            snap_token: snapData.token,
+            redirect_url: snapData.redirect_url,
+            code,
+            volume,
+            amount
+        });
+    } catch (error) {
+        console.error('❌ ERROR CREATE TRANSAKSI:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+exports.cekStatus = async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const { orderId } = req.params;
+
+        const { rows: results } = await db.query(
+            'SELECT * FROM transactions WHERE order_id = $1 AND user_id = $2',
+            [orderId, userId]
+        );
+        if (results.length === 0) {
+            return res.status(404).json({ success: false, message: 'Transaksi tidak ditemukan.' });
+        }
+
+        let tx = results[0];
+        let currentStatus = (tx.status || '').toLowerCase();
+
+        if (currentStatus !== 'success' && currentStatus !== 'failed') {
+            const { authHeader, apiBaseUrl } = getMidtransConfig();
+            const mtRes = await fetch(`${apiBaseUrl}/${encodeURIComponent(orderId)}/status`, {
+                headers: { Accept: 'application/json', Authorization: authHeader }
+            });
+
+            if (mtRes.ok) {
+                const mtData = await mtRes.json();
+                const synced = await syncTransactionStatus(orderId, mtData.transaction_status, mtData.payment_type);
+                if (synced) {
+                    tx = synced;
+                    currentStatus = (tx.status || '').toLowerCase();
+                }
+            }
+        }
+
+        res.json({
+            success: true,
+            order_id: tx.order_id,
+            status: currentStatus,
+            method: tx.method,
+            code: tx.code,
+            volume: tx.volume,
+            amount: tx.price
+        });
+    } catch (error) {
+        console.error('❌ ERROR CEK STATUS:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+exports.webhookMidtrans = async (req, res) => {
+    try {
+        const { order_id, status_code, gross_amount, signature_key, transaction_status, payment_type } = req.body;
+        if (!order_id || !status_code || !gross_amount || !signature_key) {
+            return res.status(400).json({ success: false, message: 'Payload webhook tidak lengkap' });
+        }
+
+        const { serverKey } = getMidtransConfig();
+        const expectedSignature = crypto
+            .createHash('sha512')
+            .update(`${order_id}${status_code}${gross_amount}${serverKey}`)
+            .digest('hex');
+
+        if (signature_key !== expectedSignature) {
+            return res.status(403).json({ success: false, message: 'Signature Midtrans tidak valid' });
+        }
+
+        await syncTransactionStatus(order_id, transaction_status, payment_type);
+        res.json({ success: true, message: 'Webhook diproses' });
+    } catch (error) {
+        console.error('❌ ERROR WEBHOOK MIDTRANS:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
 
 exports.hapus = async (req, res) => {
     try {
-        await db.query('DELETE FROM transactions WHERE order_id = $1', [req.body.id]);
-        res.json({ pesan: 'Transaksi dihapus!' });
-    } catch (error) { console.error("❌ ERROR HAPUS:", error); res.status(500).json({ error: error.message }); }
+        const userId = req.user.id;
+        const orderId = req.body.id;
+        if (!orderId) return res.status(400).json({ success: false, pesan: 'Order ID wajib diisi!' });
+
+        const result = await db.query(
+            'DELETE FROM transactions WHERE order_id = $1 AND user_id = $2',
+            [orderId, userId]
+        );
+
+        if (result.rowCount === 0) {
+            return res.status(403).json({
+                success: false,
+                pesan: 'Akses ditolak! Transaksi tidak ditemukan atau bukan milik Anda.'
+            });
+        }
+
+        res.json({ success: true, pesan: 'Transaksi berhasil dihapus!' });
+    } catch (error) {
+        res.status(500).json({ success: false, error: error.message });
+    }
 };
 
 exports.simpan = async (req, res) => {
@@ -29,7 +257,7 @@ exports.simpan = async (req, res) => {
             let c = 5;
 
             if (newStatus === 'success' || newStatus === 'failed') {
-                updateQuery += `, created_at = NOW()`; // Pakai NOW() database
+                updateQuery += `, created_at = NOW()`;
             }
             updateQuery += ` WHERE order_id = $${c}`; queryParams.push(orderId);
 

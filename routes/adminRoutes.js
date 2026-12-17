@@ -2,9 +2,11 @@ const express = require('express');
 const router = express.Router();
 const adminController = require('../controllers/adminController');
 const authMiddleware = require('../middlewares/authMiddleware');
+const roleMiddleware = require('../middlewares/roleMiddleware');
 
-// FIX: Aktifkan perlindungan satpam untuk SELURUH rute admin
+
 router.use(authMiddleware);
+router.use(roleMiddleware('admin'));
 
 router.get('/dashboard', adminController.getDashboard);
 router.post('/profile/update', adminController.updateProfile);
@@ -13,8 +15,10 @@ router.delete('/logs', adminController.clearLogs);
 router.get('/vouchers', adminController.getVouchers);
 
 router.route('/machines')
-    .get(adminController.getMachines);
+    .get(adminController.getMachines)
+    .post(adminController.createMachine);
 router.route('/machines/:id')
+    .get(adminController.getMachineById)
     .put(adminController.updateMachine)
     .delete(adminController.deleteMachine);
 

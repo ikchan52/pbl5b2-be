@@ -1,5 +1,6 @@
 const db = require('../config/database');
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 
 const formatTanggalWaktu = (dateValue) => {
     if (!dateValue) return '-';
@@ -188,14 +189,24 @@ exports.getUsers = async (req, res) => {
 exports.createUser = async (req, res) => {
     try {
         const email = req.body.email?.trim().toLowerCase();
-        const { name, phone_number, password } = req.body;
-        if (!name || !email || !password) return res.status(400).json({ success: false, message: 'Data wajib diisi!' });
+        const { name, password } = req.body;
+        const phone = req.body.phone_number ? String(req.body.phone_number).trim() : '';
+
+        if (!name || !email || !password) {
+            return res.status(400).json({ success: false, message: 'Data wajib diisi!' });
+        }
+        if (phone !== '' && !/^[0-9]{10,15}$/.test(phone)) {
+            return res.status(400).json({ success: false, message: 'Nomor telepon hanya boleh angka (10-15 digit)!' });
+        }
 
         const { rows: results } = await db.query('SELECT * FROM users WHERE email = $1', [email]);
         if (results.length > 0) return res.status(400).json({ success: false, message: 'Email sudah terdaftar!' });
         
-        await db.query('INSERT INTO users (name, email, phone_number, password, created_at, updated_at) VALUES ($1, $2, $3, $4, NOW(), NOW())', 
-            [name, email, phone_number || '', bcrypt.hashSync(password, 10)]);
+        const uniqueBarcode = crypto.randomUUID();
+        await db.query(
+            'INSERT INTO users (identity_barcode, name, email, phone_number, password, profile_picture, points, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())', 
+            [uniqueBarcode, name, email, phone, bcrypt.hashSync(password, 10), '', 0]
+        );
         res.json({ success: true, message: 'Anggota berhasil ditambahkan!' });
     } catch (error) { res.status(500).json({ success: false, message: 'Error Database: ' + error.message }); }
 };
@@ -203,10 +214,15 @@ exports.createUser = async (req, res) => {
 exports.updateUser = async (req, res) => {
     try {
         const email = req.body.email?.trim().toLowerCase();
-        const { name, phone_number, password } = req.body;
+        const { name, password } = req.body;
+        const phone = req.body.phone_number ? String(req.body.phone_number).trim() : '';
+
+        if (phone !== '' && !/^[0-9]{10,15}$/.test(phone)) {
+            return res.status(400).json({ success: false, message: 'Nomor telepon hanya boleh angka (10-15 digit)!' });
+        }
         
         let updateQuery = 'UPDATE users SET name = $1, email = $2, phone_number = $3, updated_at = NOW()';
-        let params = [name, email, phone_number || ''];
+        let params = [name, email, phone];
         let c = 4;
 
         if (password?.trim()) { updateQuery += `, password = $${c++}`; params.push(bcrypt.hashSync(password, 10)); }
@@ -261,4 +277,23 @@ exports.deleteWaterInventory = async (req, res) => {
         await db.query('DELETE FROM water_inventory WHERE id = $1', [req.params.id]);
         res.json({ success: true, message: 'Stok air berhasil dihapus!' });
     } catch (error) { res.status(500).json({ success: false, message: 'Error Database: ' + error.message }); }
+};
+
+exports.getMachineById = async (req, res) => {
+    try {
+        const { rows } = await db.query('SELECT * FROM machines WHERE id = $1', [req.params.id]);
+        if (rows.length === 0) return res.status(404).json({ success: false, message: 'Mesin tidak ditemukan' });
+        res.json({ success: true, data: rows[0] });
+    } catch (error) { res.status(500).json({ success: false, message: error.message }); }
+};
+
+exports.createMachine = async (req, res) => {
+    try {
+        const { name, location, latitude, longitude, status, api_key } = req.body;
+        const { rows } = await db.query(
+            'INSERT INTO machines (name, location, latitude, longitude, status, api_key, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW()) RETURNING *',
+            [name, location, latitude || null, longitude || null, status || 'offline', api_key]
+        );
+        res.json({ success: true, message: 'Mesin berhasil ditambahkan!', data: rows[0] });
+    } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 };

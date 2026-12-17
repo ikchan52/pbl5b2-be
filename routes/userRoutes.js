@@ -13,7 +13,6 @@ router.put('/change-password', authMiddleware, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Password lama dan baru wajib diisi!' });
         }
 
-        // PostgreSQL: Extract rows dan gunakan param $1
         const { rows: users } = await db.query('SELECT * FROM users WHERE id = $1', [userId]);
         if (users.length === 0) {
             return res.status(404).json({ success: false, message: 'User tidak ditemukan.' });
@@ -21,17 +20,14 @@ router.put('/change-password', authMiddleware, async (req, res) => {
 
         const user = users[0];
         
-        // Validasi password lama
         const isMatch = await bcrypt.compare(old_password, user.password);
         if (!isMatch) {
             return res.status(400).json({ success: false, message: 'Password lama salah!' });
         }
 
-        // Hash password baru
         const salt = await bcrypt.genSalt(10);
         const hashedNewPassword = await bcrypt.hash(new_password, salt);
 
-        // PostgreSQL: Gunakan param $1, $2
         await db.query('UPDATE users SET password = $1 WHERE id = $2', [hashedNewPassword, userId]);
 
         res.json({ success: true, message: 'Password berhasil diubah!' });
@@ -41,7 +37,6 @@ router.put('/change-password', authMiddleware, async (req, res) => {
     }
 });
 
-// Mengambil jumlah poin user saat ini
 router.get('/poin', authMiddleware, async (req, res) => {
     try {
         const userId = req.user.id;
@@ -53,10 +48,9 @@ router.get('/poin', authMiddleware, async (req, res) => {
     }
 });
 
-// Mengambil riwayat poin dengan format yang dibaca Flutter
 router.get('/riwayat-poin', authMiddleware, async (req, res) => {
     try {
-        const userId = req.query.user_id || req.user.id; 
+        const userId = req.user.id;
         const { rows: mutations } = await db.query(`
             SELECT id, type, description as title, 'Aktivitas Poin' as description, amount as points, created_at as date 
             FROM point_mutations 
@@ -64,7 +58,6 @@ router.get('/riwayat-poin', authMiddleware, async (req, res) => {
             ORDER BY created_at DESC
         `, [userId]);
         
-        // Konversi ke format JSON array yang diharapkan aplikasi Flutter
         const formatted = mutations.map(m => ({
             id: m.id,
             type: m.type === 'earn' ? 'masuk' : 'keluar',
@@ -77,6 +70,109 @@ router.get('/riwayat-poin', authMiddleware, async (req, res) => {
         res.json(formatted);
     } catch (error) {
         res.status(500).json({ error: error.message });
+    }
+});
+
+router.post('/redeem-poin', authMiddleware, async (req, res) => {
+    const userId = req.user.id;
+    const volume = parseInt(req.body.volume, 10);
+
+    if (isNaN(volume) || volume < 100 || volume > 1500) {
+        return res.status(400).json({
+            success: false,
+            message: 'Volume air harus antara 100 ml hingga 1500 ml.'
+        });
+    }
+
+    const POINT_RATE_PER_ML = 5;
+    const pointsNeeded = volume * POINT_RATE_PER_ML;
+    const client = await db.connect();
+
+    try {
+        await client.query('BEGIN');
+
+        const { rows: users } = await client.query(
+            'SELECT COALESCE(points, 0) AS points FROM users WHERE id = $1 FOR UPDATE',
+            [userId]
+        );
+
+        if (users.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, message: 'User tidak ditemukan.' });
+        }
+
+        const currentPoints = parseInt(users[0].points, 10) || 0;
+        if (currentPoints < pointsNeeded) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+                success: false,
+                message: `Poin tidak cukup. Dibutuhkan ${pointsNeeded} poin, saldo Anda ${currentPoints} poin.`
+            });
+        }
+
+        let voucherCode = '';
+        for (let i = 0; i < 10; i++) {
+            const candidate = Math.floor(100000 + Math.random() * 900000).toString();
+            const { rows: existing } = await client.query(
+                'SELECT id FROM vouchers WHERE code = $1',
+                [candidate]
+            );
+            if (existing.length === 0) {
+                voucherCode = candidate;
+                break;
+            }
+        }
+
+        if (!voucherCode) {
+            await client.query('ROLLBACK');
+            return res.status(500).json({ success: false, message: 'Gagal membuat kode voucher unik.' });
+        }
+
+        const orderId = `POIN-${Date.now()}-${userId}`;
+        const remainingPoints = currentPoints - pointsNeeded;
+
+        await client.query(
+            'UPDATE users SET points = $1, updated_at = NOW() WHERE id = $2',
+            [remainingPoints, userId]
+        );
+
+        await client.query(
+            `INSERT INTO point_mutations (user_id, machine_id, type, amount, balance_after, description, created_at)
+             VALUES ($1, NULL, 'redeem', $2, $3, $4, NOW())`,
+            [userId, pointsNeeded, remainingPoints, `Tukar Voucher Air ${volume} ml`]
+        );
+
+        await client.query(
+            `INSERT INTO transactions (user_id, order_id, code, snap_token, volume, price, status, method, created_at)
+             VALUES ($1, $2, $3, '', $4, $5, 'success', 'Poin', NOW())`,
+            [userId, orderId, voucherCode, String(volume), pointsNeeded]
+        );
+
+        await client.query(
+            `INSERT INTO vouchers (code, user_id, value_liter, status, created_at)
+             VALUES ($1, $2, $3, 'pending', NOW())`,
+            [voucherCode, userId, String(volume)]
+        );
+
+        await client.query('COMMIT');
+
+        res.json({
+            success: true,
+            message: 'Penukaran poin berhasil!',
+            data: {
+                order_id: orderId,
+                code: voucherCode,
+                volume,
+                points_used: pointsNeeded,
+                remaining_points: remainingPoints
+            }
+        });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('❌ ERROR REDEEM POIN:', error);
+        res.status(500).json({ success: false, message: error.message });
+    } finally {
+        client.release();
     }
 });
 
