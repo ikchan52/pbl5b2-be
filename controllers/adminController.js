@@ -7,14 +7,20 @@ const formatTanggalWaktu = (dateValue) => {
     try {
         let dateObj = dateValue instanceof Date ? dateValue : new Date(Number(dateValue) || dateValue.toString().replace(' ', 'T'));
         if (isNaN(dateObj.getTime())) return '-';
-        
-        const day = String(dateObj.getDate()).padStart(2, '0');
+
+        const parts = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Makassar',
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false
+        }).formatToParts(dateObj);
+        const partMap = Object.fromEntries(parts.map(p => [p.type, p.value]));
         const bln = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Ags', 'Sep', 'Okt', 'Nov', 'Des'];
-        const month = bln[dateObj.getMonth()];
-        const year = dateObj.getFullYear();
-        const hours = String(dateObj.getHours()).padStart(2, '0');
-        const minutes = String(dateObj.getMinutes()).padStart(2, '0');
-        return `${day} ${month} ${year}, ${hours}:${minutes}`;
+        const month = bln[parseInt(partMap.month, 10) - 1];
+        return `${partMap.day} ${month} ${partMap.year}, ${partMap.hour}:${partMap.minute}`;
     } catch (e) { return '-'; }
 };
 
@@ -114,7 +120,7 @@ exports.getVouchers = async (req, res) => {
 exports.getMachines = async (req, res) => {
     try {
         const { rows: results } = await db.query(`
-            SELECT m.id, m.name, m.location, m.latitude, m.longitude, m.status, m.api_key, 
+            SELECT m.id, m.name, m.location, m.machine_type, COALESCE(m.is_full, FALSE) as is_full, m.latitude, m.longitude, m.status, m.api_key, 
             m.last_ping as last_heartbeat, (EXTRACT(EPOCH FROM m.last_ping) * 1000) as heartbeat_ms,
             EXTRACT(EPOCH FROM (NOW() - m.last_ping)) as diff_seconds,
             (SELECT updated_at FROM water_inventory WHERE machine_id = m.id ORDER BY updated_at DESC LIMIT 1) as last_refill,
@@ -181,7 +187,7 @@ exports.getTransactions = async (req, res) => {
 
 exports.getUsers = async (req, res) => {
     try {
-        const { rows: results } = await db.query('SELECT id, name, email, phone_number, profile_picture FROM users ORDER BY id ASC');
+        const { rows: results } = await db.query('SELECT id, name, email, phone_number, profile_picture, COALESCE(points, 0) AS points FROM users ORDER BY id ASC');
         res.json({ success: true, data: results });
     } catch (error) { res.status(500).json({ success: false, message: 'Error Database: ' + error.message }); }
 };

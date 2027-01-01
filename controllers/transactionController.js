@@ -309,18 +309,25 @@ exports.getTransaksi = async (req, res) => {
         
         const formattedResults = results.map(row => {
             const txTime = parseInt(row.tx_ms) || Date.now();
-            let formattedDate = new Date(txTime).toISOString(); 
-            
+            const dateIso = new Date(txTime).toISOString();
+            let formattedDate = dateIso;
+
             if (row.created_at) {
-                const dateObj = new Date(row.created_at);
+                const dateObj = new Date(txTime);
                 if (!isNaN(dateObj.getTime())) {
-                    const day = String(dateObj.getDate()).padStart(2, '0');
+                    const parts = new Intl.DateTimeFormat('en-GB', {
+                        timeZone: 'Asia/Makassar',
+                        day: '2-digit',
+                        month: '2-digit',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        hour12: false
+                    }).formatToParts(dateObj);
+                    const partMap = Object.fromEntries(parts.map(p => [p.type, p.value]));
                     const bln = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Ags', 'Sep', 'Okt', 'Nov', 'Des'];
-                    const month = bln[dateObj.getMonth()];
-                    const year = dateObj.getFullYear();
-                    const hours = String(dateObj.getHours()).padStart(2, '0');
-                    const minutes = String(dateObj.getMinutes()).padStart(2, '0');
-                    formattedDate = `${day} ${month} ${year}, ${hours}:${minutes}`;
+                    const month = bln[parseInt(partMap.month, 10) - 1];
+                    formattedDate = `${partMap.day} ${month} ${partMap.year}, ${partMap.hour}:${partMap.minute}`;
                 }
             }
 
@@ -329,7 +336,7 @@ exports.getTransaksi = async (req, res) => {
             let finalStatus = row.tx_status === 'failed' ? 'Gagal' : row.tx_status === 'success' ? (row.voucher_status === 'success' ? 'Sudah Dipakai' : 'Berhasil') : 'Pending';
 
             return {
-                id: row.id, code: row.code, snap_token: row.snap_token, date: formattedDate, status: finalStatus,
+                id: row.id, code: row.code, snap_token: row.snap_token, date: formattedDate, date_iso: dateIso, status: finalStatus,
                 amount: `Rp ${row.amount}`, volume: row.volume, method: paymentMethod, expiry_time: txTime + 57000
             };
         });

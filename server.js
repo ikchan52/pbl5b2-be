@@ -33,8 +33,9 @@ app.use('/api/user', userRoutes);
 startHeartbeatWorker();
 
 const PORT = process.env.PORT || 8000;
-app.listen(PORT, () => {
+app.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 API jalan di http://localhost:${PORT}`);
+    console.log(`📡 Akses lokal ESP32 (hotspot): http://192.168.137.1:${PORT}/api`);
     
     console.log("=== DAFTAR ROUTE API ===");
     console.log(expressListRoutes(app));

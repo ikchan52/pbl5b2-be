@@ -5,14 +5,24 @@ const crypto = require('crypto');
 
 exports.login = async (req, res) => {
     try {
-        const email = req.body.email?.trim().toLowerCase();
-        const { password } = req.body;
+        const email = req.body.email?.trim().toLowerCase() || '';
+        const password = typeof req.body.password === 'string' ? req.body.password : '';
+
+        if (!email && !password) {
+            return res.status(400).json({ success: false, message: 'Email dan password wajib diisi!' });
+        }
+        if (!email) {
+            return res.status(400).json({ success: false, message: 'Email wajib diisi!' });
+        }
+        if (!password) {
+            return res.status(400).json({ success: false, message: 'Password wajib diisi!' });
+        }
 
         const { rows: adminResults } = await db.query('SELECT * FROM admins WHERE email = $1', [email]);
         if (adminResults.length > 0) {
             const admin = adminResults[0];
             let isPasswordValid = admin.password.startsWith('$2') ? bcrypt.compareSync(password, admin.password) : (password === admin.password);
-            if (!isPasswordValid) return res.status(400).json({ success: false, message: 'Password Admin salah!' });
+            if (!isPasswordValid) return res.status(400).json({ success: false, message: 'Email atau password salah!' });
             
             const token = jwt.sign({ id: admin.id, role: 'admin' }, process.env.JWT_SECRET, { expiresIn: '1d' });
             delete admin.password;
@@ -23,7 +33,7 @@ exports.login = async (req, res) => {
         if (userResults.length === 0) return res.status(400).json({ success: false, message: 'Email tidak ditemukan!' });
 
         const user = userResults[0];
-        if (!bcrypt.compareSync(password, user.password)) return res.status(400).json({ success: false, message: 'Password User salah!' });
+        if (!bcrypt.compareSync(password, user.password)) return res.status(400).json({ success: false, message: 'Password salah!' });
         
         const token = jwt.sign({ id: user.id, role: 'mahasiswa' }, process.env.JWT_SECRET, { expiresIn: '1d' });
         delete user.password;
@@ -33,12 +43,30 @@ exports.login = async (req, res) => {
 
 exports.register = async (req, res) => {
     try {
-        const email = req.body.email?.trim().toLowerCase();
-        const { name, password } = req.body;
+        const email = req.body.email?.trim().toLowerCase() || '';
+        const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+        const password = typeof req.body.password === 'string' ? req.body.password : '';
         const phone = req.body.phone_number ? String(req.body.phone_number).trim() : '';
 
+        if (!name && !email && !password) {
+            return res.status(400).json({ success: false, message: 'Nama, email, dan password wajib diisi!' });
+        }
+        if (!name) {
+            return res.status(400).json({ success: false, message: 'Nama wajib diisi!' });
+        }
+        if (!email) {
+            return res.status(400).json({ success: false, message: 'Email wajib diisi!' });
+        }
+
         const emailRegex = /^[a-zA-Z0-9._%+-]+@(gmail\.com|yahoo\.com|email\.com|hotmail\.com|outlook\.com|icloud\.com)$/i;
-        if (!emailRegex.test(email)) return res.status(400).json({ success: false, message: 'Gunakan email resmi!' });
+        if (!emailRegex.test(email)) return res.status(400).json({ success: false, message: 'Gunakan email resmi (gmail.com, yahoo.com, dll)!' });
+
+        if (!password) {
+            return res.status(400).json({ success: false, message: 'Password wajib diisi!' });
+        }
+        if (password.length < 6) {
+            return res.status(400).json({ success: false, message: 'Password minimal 6 karakter!' });
+        }
 
         if (phone !== '' && !/^[0-9]{10,15}$/.test(phone)) {
             return res.status(400).json({ success: false, message: 'Nomor telepon hanya boleh angka (10-15 digit)!' });

@@ -4,6 +4,8 @@ exports.ping = async (req, res) => {
     try {
         const macAddress = (req.body.mac_address || '').trim();
         const incomingType = req.body.machine_type === 'waste_bin' ? 'waste_bin' : 'water_charger';
+        const hasIsFull = typeof req.body.is_full === 'boolean';
+        const isFullValue = req.body.is_full === true;
 
         if (!macAddress) {
             return res.status(400).json({ error: 'MAC Address wajib dikirim' });
@@ -18,11 +20,19 @@ exports.ping = async (req, res) => {
             const machine = machines[0];
             const isMaintenance = machine.status === 'maintenance';
             const incomingStatus = isMaintenance ? 'maintenance' : 'online';
+            const nextIsFull = hasIsFull ? isFullValue : Boolean(machine.is_full);
 
-            await db.query(
-                'UPDATE machines SET status = $1, last_ping = NOW() WHERE id = $2',
-                [incomingStatus, machine.id]
-            );
+            if (hasIsFull) {
+                await db.query(
+                    'UPDATE machines SET status = $1, is_full = $2, last_ping = NOW() WHERE id = $3',
+                    [incomingStatus, isFullValue, machine.id]
+                );
+            } else {
+                await db.query(
+                    'UPDATE machines SET status = $1, last_ping = NOW() WHERE id = $2',
+                    [incomingStatus, machine.id]
+                );
+            }
 
             const { rows: logRes } = await db.query(
                 'SELECT status FROM heartbeat_logs WHERE machine_id = $1 ORDER BY id DESC LIMIT 1',
@@ -51,14 +61,16 @@ exports.ping = async (req, res) => {
                 machine_id: machine.id,
                 machine_type: machine.machine_type || incomingType,
                 water_left: waterLeft,
+                is_full: nextIsFull,
                 maintenance: isMaintenance
             });
         } else {
             const defaultName = incomingType === 'waste_bin' ? 'Waste Bin' : 'Water Charger';
+            const initialIsFull = hasIsFull ? isFullValue : false;
 
             const { rows: insertResult } = await db.query(
-                'INSERT INTO machines (name, location, machine_type, status, api_key, last_ping) VALUES ($1, $2, $3, $4, $5, NOW()) RETURNING id',
-                [defaultName, 'Belum Diset', incomingType, 'online', macAddress]
+                'INSERT INTO machines (name, location, machine_type, status, is_full, api_key, last_ping) VALUES ($1, $2, $3, $4, $5, $6, NOW()) RETURNING id',
+                [defaultName, 'Belum Diset', incomingType, 'online', initialIsFull, macAddress]
             );
             const newMachineId = insertResult[0].id;
 
@@ -79,6 +91,7 @@ exports.ping = async (req, res) => {
                 machine_id: newMachineId,
                 machine_type: incomingType,
                 water_left: 0,
+                is_full: initialIsFull,
                 maintenance: false
             });
         }
@@ -215,7 +228,15 @@ exports.startPointSession = async (req, res) => {
         }
 
         const { rows: bins } = await db.query(
-            "SELECT id, name FROM machines WHERE machine_type = 'waste_bin' ORDER BY last_ping DESC NULLS LAST, id DESC LIMIT 1"
+            `SELECT id, name, status,
+                    EXTRACT(EPOCH FROM (NOW() - last_ping)) AS diff_seconds
+             FROM machines
+             WHERE machine_type = 'waste_bin'
+             ORDER BY
+               CASE WHEN status = 'online' AND last_ping IS NOT NULL AND EXTRACT(EPOCH FROM (NOW() - last_ping)) <= 35 THEN 0 ELSE 1 END,
+               last_ping DESC NULLS LAST,
+               id DESC
+             LIMIT 1`
         );
         if (bins.length === 0) {
             return res.status(400).json({ success: false, message: 'Mesin Waste Bin belum terdaftar' });
@@ -223,6 +244,14 @@ exports.startPointSession = async (req, res) => {
 
         const user = users[0];
         const wasteBin = bins[0];
+        const isOnline = wasteBin.status === 'online' && wasteBin.diff_seconds !== null && parseFloat(wasteBin.diff_seconds) <= 35;
+
+        if (wasteBin.status === 'maintenance') {
+            return res.status(400).json({ success: false, message: 'Mesin Waste Bin sedang maintenance' });
+        }
+        if (!isOnline) {
+            return res.status(400).json({ success: false, message: 'Mesin Waste Bin sedang offline' });
+        }
 
         activePointSessions.set(wasteBin.id, {
             userId: user.id,
@@ -262,7 +291,13 @@ exports.getPointStatus = async (req, res) => {
 
         if (!wasteBinId) {
             const { rows: bins } = await db.query(
-                "SELECT id FROM machines WHERE machine_type = 'waste_bin' ORDER BY last_ping DESC NULLS LAST, id DESC LIMIT 1"
+                `SELECT id FROM machines
+                 WHERE machine_type = 'waste_bin'
+                 ORDER BY
+                   CASE WHEN status = 'online' AND last_ping IS NOT NULL AND EXTRACT(EPOCH FROM (NOW() - last_ping)) <= 35 THEN 0 ELSE 1 END,
+                   last_ping DESC NULLS LAST,
+                   id DESC
+                 LIMIT 1`
             );
             if (bins.length > 0) wasteBinId = bins[0].id;
         }
@@ -290,6 +325,8 @@ exports.depositBottle = async (req, res) => {
         const macAddress = (req.body.mac_address || '').trim();
         const weightGram = parseFloat(req.body.weight_gram);
         const ref = (req.body.ref || '').trim();
+        const rawColor = (req.body.color || req.body.bottle_color || 'bening').toString().trim().toLowerCase();
+        const hasCap = req.body.has_cap === true || req.body.has_cap === 'true' || req.body.has_cap === 1;
 
         if (!macAddress || isNaN(weightGram)) {
             return res.status(400).json({ success: false, message: 'Data mesin atau berat tidak valid' });
@@ -299,19 +336,48 @@ exports.depositBottle = async (req, res) => {
             return res.json({ success: true, duplicate: true });
         }
 
-        let pointsEarned = 0;
-        let kategori = '';
-        if (weightGram >= 5.0 && weightGram < 15.0) {
-            pointsEarned = 10;
-            kategori = 'Botol Kecil';
-        } else if (weightGram >= 15.0 && weightGram < 26.0) {
-            pointsEarned = 25;
-            kategori = 'Botol Sedang';
-        } else if (weightGram >= 26.0 && weightGram <= 50.0) {
-            pointsEarned = 50;
-            kategori = 'Botol Besar';
+        // Aturan Konversi Botol PET (acuan Excel BSU Denpasar, 1 Poin = Rp 1)
+        const NILAI_SATU_POIN = 1;
+        let colorKey = 'bening';
+        if (rawColor === 'biru' || rawColor === 'blue') {
+            colorKey = 'biru';
+        } else if (rawColor === 'hijau' || rawColor === 'green') {
+            return res.status(400).json({ success: false, message: 'Botol PET Hijau ditolak pengepul' });
+        } else if (rawColor === 'bening' || rawColor === 'clear' || rawColor === '') {
+            colorKey = 'bening';
         } else {
-            return res.status(400).json({ success: false, message: 'Berat botol di luar batas (5-50g)' });
+            return res.status(400).json({ success: false, message: `Warna botol tidak didukung: ${rawColor}` });
+        }
+
+        if (hasCap) {
+            return res.status(400).json({ success: false, message: 'Botol bertutup tidak memenuhi syarat' });
+        }
+
+        let sizeLabel = '';
+        if (weightGram >= 14.0 && weightGram <= 18.0) {
+            sizeLabel = '600 mL';
+        } else if (weightGram >= 25.0 && weightGram <= 35.0) {
+            sizeLabel = '1.500 mL';
+        } else if (weightGram > 35.0) {
+            return res.status(400).json({
+                success: false,
+                message: weightGram > 50.0
+                    ? 'Berat botol over (>50g, benda asing/luar lingkup)'
+                    : 'Berat berlebih (>35g, terindikasi air/tutup/benda asing)'
+            });
+        } else {
+            return res.status(400).json({
+                success: false,
+                message: 'Berat botol di luar toleransi (14-18g atau 25-35g)'
+            });
+        }
+
+        const hargaUserPerKg = colorKey === 'biru' ? 500 : 800;
+        const pointsEarned = Math.floor((weightGram * hargaUserPerKg) / 1000 / NILAI_SATU_POIN);
+        const kategori = colorKey === 'biru' ? `PET Biru ${sizeLabel}` : `PET Bening ${sizeLabel}`;
+
+        if (pointsEarned <= 0) {
+            return res.status(400).json({ success: false, message: 'Perhitungan poin tidak valid (0 poin)' });
         }
 
         const { rows: mRes } = await db.query('SELECT id FROM machines WHERE api_key = $1', [macAddress]);
@@ -370,11 +436,32 @@ exports.depositBottle = async (req, res) => {
 
 exports.stopPointSession = async (req, res) => {
     try {
-        const { rows: bins } = await db.query(
-            "SELECT id FROM machines WHERE machine_type = 'waste_bin' ORDER BY last_ping DESC NULLS LAST, id DESC LIMIT 1"
-        );
-        if (bins.length > 0) {
-            activePointSessions.delete(bins[0].id);
+        const macAddress = (req.body.mac_address || '').trim();
+        let wasteBinId = null;
+
+        if (macAddress) {
+            const { rows: mRes } = await db.query(
+                "SELECT id FROM machines WHERE api_key = $1 AND machine_type = 'waste_bin'",
+                [macAddress]
+            );
+            if (mRes.length > 0) wasteBinId = mRes[0].id;
+        }
+
+        if (!wasteBinId) {
+            const { rows: bins } = await db.query(
+                `SELECT id FROM machines
+                 WHERE machine_type = 'waste_bin'
+                 ORDER BY
+                   CASE WHEN status = 'online' AND last_ping IS NOT NULL AND EXTRACT(EPOCH FROM (NOW() - last_ping)) <= 35 THEN 0 ELSE 1 END,
+                   last_ping DESC NULLS LAST,
+                   id DESC
+                 LIMIT 1`
+            );
+            if (bins.length > 0) wasteBinId = bins[0].id;
+        }
+
+        if (wasteBinId) {
+            activePointSessions.delete(wasteBinId);
         }
         return res.json({ success: true, message: 'Sesi poin ditutup' });
     } catch (error) {
